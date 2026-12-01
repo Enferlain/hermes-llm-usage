@@ -71,7 +71,7 @@ class DesktopPluginCompatibilityTests(unittest.TestCase):
         self.assertIn("disposePane()", source)
         self.assertIn("registerPane()", source)
         self.assertIn("const PROVIDERS_STORAGE_KEY = 'visibleProviders.v1'", source)
-        self.assertIn("function SettingsMenu({ storage })", source)
+        self.assertIn("function SettingsMenu({ storage, providers })", source)
         self.assertIn("Nous Research", source)
         self.assertIn("const SIZE_STORAGE_KEY = 'floatingSize.v1'", source)
         self.assertIn("width: mode === 'float' ? `${size.width}px` : undefined", source)

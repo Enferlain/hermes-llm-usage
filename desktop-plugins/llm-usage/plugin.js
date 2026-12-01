@@ -9,6 +9,11 @@
  *   Venice      — DIEM epoch / USD balance
  *
  * Account plan windows / balances only — never API-key caps as balances.
+ *
+ * Expiry & rollover alerts (settings via the gear popover): warns before a
+ * window resets while it is still mostly unused ("use it or lose it"), and
+ * announces rollovers. Leads, usage cap and per-provider mute are adjustable;
+ * every notification fires at most once per window instance.
  */
 
 import {
@@ -35,9 +40,9 @@ import {
   useValue,
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
-const VERSION = '0.5.0'
+const VERSION = '0.6.0'
 const ID = 'llm-usage'
 const ROUTE = '/llm-usage'
 const REST_TIMEOUT_MS = 90_000
@@ -47,16 +52,40 @@ const MODE_STORAGE_KEY = 'panelMode.v1'
 const DEFAULT_PANEL_MODE = 'float'
 const PROVIDERS_STORAGE_KEY = 'visibleProviders.v1'
 const SIZE_STORAGE_KEY = 'floatingSize.v1'
+const ALERTS_STORAGE_KEY = 'alerts.v1'
+const ALERT_SEEN_STORAGE_KEY = 'alertSeen.v1'
+const ALERT_FIRED_STORAGE_KEY = 'alertFired.v1'
 const QUERY_KEY = [ID, 'usage']
 const DEFAULT_VISIBLE_PROVIDERS = ['anthropic', 'grok', 'codex', 'zai', 'antigravity', 'nous', 'venice']
 const DEFAULT_FLOATING_SIZE = { width: 330, height: 384 }
 const SIZE_LIMITS = { width: [280, 560], height: [260, 720] }
+
+/**
+ * Expiry / rollover alert defaults.
+ *
+ * Leads are per window class and staged: each entry fires once while the
+ * time-to-reset sits in its band (larger lead → 0), so "10, 5" hours warns
+ * ten hours out and again five hours out — never both at once. The usage cap
+ * keeps expiry warnings to the use-it-or-lose-it case: a window already more
+ * than half spent has nothing meaningful left to save. Rollover notices have
+ * no cap — a reset is worth knowing regardless of how the outgoing window
+ * ended. Muted providers opt out of both.
+ */
+const DEFAULT_ALERTS = {
+  enabled: true,
+  rollover: true,
+  leadsFiveHourMin: [60],
+  leadsWeeklyHours: [10, 5],
+  usageCapPct: 50,
+  mutedProviders: [],
+}
 
 /** Shared open-state for the active panel (chip ↔ close button). */
 const $floatingOpen = atom(true)
 const $panelMode = atom(DEFAULT_PANEL_MODE)
 const $visibleProviders = atom(DEFAULT_VISIBLE_PROVIDERS)
 const $floatingSize = atom(DEFAULT_FLOATING_SIZE)
+const $alerts = atom(DEFAULT_ALERTS)
 
 /** @typedef {{ label: string, used_pct: number, reset_label?: string | null, id?: string }} QuotaWindow */
 /** @typedef {{
@@ -307,6 +336,201 @@ function formatEpochWhen(epoch) {
   } catch {
     return ''
   }
+}
+
+// ── Expiry / rollover alerts ─────────────────────────────────────────────────
+//
+// Pure logic, kept free of SDK imports so it can be exercised directly by
+// tests/test_desktop_plugin_alerts.py (which loads the source with the import
+// block stripped). The ticker in register() owns the clock, the network and
+// the persistence; everything below only decides *what* to notify.
+
+const ALERT_PRUNE_SEC = 48 * 3600
+const ALERT_MAX_LEAD_SEC = 14 * 24 * 3600
+
+/** "60, 30" minutes (or "10, 5" hours) → descending seconds, invalid → null. */
+function parseLeadsList(raw, unitSec) {
+  const text = String(raw ?? '').trim()
+  if (!text) return []
+  const parts = text.split(/[,\s]+/).filter(Boolean)
+  const values = parts.map((tok) => Number(tok))
+  if (values.some((v) => !Number.isFinite(v) || v <= 0)) return null
+  return values
+    .map((v) => Math.min(Math.round(v * unitSec), ALERT_MAX_LEAD_SEC))
+    .sort((a, b) => b - a)
+}
+
+function normalizeLeadList(raw, unitSec, fallback) {
+  if (!Array.isArray(raw)) return fallback
+  const values = raw.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+  if (!values.length) return []
+  return values
+    .map((v) => Math.min(Math.round(v * unitSec), ALERT_MAX_LEAD_SEC))
+    .sort((a, b) => b - a)
+}
+
+function normalizeAlerts(raw) {
+  const base = {
+    enabled: DEFAULT_ALERTS.enabled,
+    rollover: DEFAULT_ALERTS.rollover,
+    leadsFiveHourMin: DEFAULT_ALERTS.leadsFiveHourMin,
+    leadsWeeklyHours: DEFAULT_ALERTS.leadsWeeklyHours,
+    usageCapPct: DEFAULT_ALERTS.usageCapPct,
+    mutedProviders: DEFAULT_ALERTS.mutedProviders,
+  }
+  if (!raw || typeof raw !== 'object') return base
+  if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled
+  if (typeof raw.rollover === 'boolean') base.rollover = raw.rollover
+  base.leadsFiveHourMin = normalizeLeadList(raw.leadsFiveHourMin, 60, base.leadsFiveHourMin)
+  base.leadsWeeklyHours = normalizeLeadList(raw.leadsWeeklyHours, 3600, base.leadsWeeklyHours)
+  const cap = Number(raw.usageCapPct)
+  if (Number.isFinite(cap)) base.usageCapPct = Math.min(100, Math.max(0, cap))
+  if (Array.isArray(raw.mutedProviders)) {
+    base.mutedProviders = raw.mutedProviders.filter((id) => typeof id === 'string')
+  }
+  return base
+}
+
+/** Weekly-class windows follow the weekly lead list; everything else (5-hour,
+ * session, monthly, and any future window type) follows the 5-hour list — a
+ * window type nobody taught us still warns, just on the shorter schedule. */
+function alertWindowClass(w) {
+  return /week/i.test(`${w.id || ''} ${w.label || ''}`) ? 'weekly' : 'fiveHour'
+}
+
+function fmtAlertRel(sec) {
+  const mins = Math.max(1, Math.round(sec / 60))
+  if (mins < 60) return `${mins}m`
+  if (mins < 48 * 60) return `${Math.round(mins / 60)}h`
+  return `${Math.round(mins / (60 * 24))}d`
+}
+
+function alertWindowKey(providerId, w) {
+  return `${providerId}:${w.id || w.label || 'window'}`
+}
+
+function alertRolloverMessage(providerName, windowLabel, used) {
+  const ended = typeof used === 'number' ? `ended ${Math.round(used)}% used` : 'quota reset'
+  return `${providerName} ${windowLabel} rolled over — ${ended}`
+}
+
+/**
+ * Evaluate one usage payload for notifications.
+ *
+ * `seen` maps window key → { resets_at, used_pct, label } from the previous
+ * tick; `fired` maps notification key → the resets_at it belongs to. Both are
+ * plain objects so they round-trip through plugin storage. Notification keys
+ * embed the window instance's resets_at, so every window instance is judged
+ * and deduped independently — a stage never re-fires, and a window that
+ * rolled while the app was closed still reports once.
+ *
+ * Returns { fires, seenNext, firedNext }: the notifications to send now, the
+ * seen map for the next tick, and the fired map to persist (pruned to 48h).
+ */
+function evaluateAlerts({ providers, settings, seen, fired, now }) {
+  const fires = []
+  const seenNext = {}
+  const firedNext = {}
+  const capRaw = Number(settings.usageCapPct)
+  const cap = Number.isFinite(capRaw) ? Math.min(100, Math.max(0, capRaw)) : DEFAULT_ALERTS.usageCapPct
+  const muted = new Set(Array.isArray(settings.mutedProviders) ? settings.mutedProviders : [])
+  const leadsFiveHour = normalizeLeadList(settings.leadsFiveHourMin, 60, DEFAULT_ALERTS.leadsFiveHourMin)
+  const leadsWeekly = normalizeLeadList(settings.leadsWeeklyHours, 3600, DEFAULT_ALERTS.leadsWeeklyHours)
+  const pruneBefore = now - ALERT_PRUNE_SEC
+
+  const remember = (key, at) => {
+    if (fired[key] != null) firedNext[key] = fired[key]
+  }
+
+  for (const p of providers) {
+    if (muted.has(p.id)) continue
+    for (const w of p.windows || []) {
+      const key = alertWindowKey(p.id, w)
+      const at = resolveResetEpoch(w)
+      if (at == null) continue
+      const used = typeof w.used_pct === 'number' ? w.used_pct : null
+
+      if (at <= now) {
+        // The snapshot still shows the outgoing instance: its reset time has
+        // passed, so the rollover already happened. This is also the path
+        // that catches up on resets that occurred while the app was closed.
+        const rkey = `${key}:${at}:rollover`
+        if (settings.enabled && settings.rollover && fired[rkey] == null) {
+          firedNext[rkey] = at
+          fires.push({
+            key: rkey,
+            kind: 'rollover',
+            message: alertRolloverMessage(p.name, shortLabel(w), used),
+          })
+        } else {
+          remember(rkey, at)
+        }
+        continue
+      }
+
+      if (settings.enabled && used != null && used <= cap) {
+        const list = alertWindowClass(w) === 'weekly' ? leadsWeekly : leadsFiveHour
+        const remain = at - now
+        for (let i = 0; i < list.length; i++) {
+          // Band (next smaller lead, this lead]: exactly one stage is active
+          // at any moment, so reopening the app late fires the deepest stage
+          // that still applies instead of the whole list at once.
+          const lower = i + 1 < list.length ? list[i + 1] : 0
+          if (remain <= list[i] && remain > lower) {
+            const ekey = `${key}:${at}:${list[i]}`
+            if (fired[ekey] == null) {
+              firedNext[ekey] = at
+              fires.push({
+                key: ekey,
+                kind: 'expiry',
+                message: `${p.name} ${shortLabel(w)} resets in ${fmtAlertRel(remain)} — ${Math.round(100 - used)}% unused`,
+              })
+            } else {
+              remember(ekey, at)
+            }
+            break
+          }
+        }
+      }
+
+      seenNext[key] = { resets_at: at, used_pct: used ?? 0, label: shortLabel(w) }
+    }
+  }
+
+  // Instances replaced between ticks: the provider now reports a newer window
+  // (or stopped reporting one), and the previously seen instance's reset has
+  // passed. The window identity embeds resets_at, so the message reports the
+  // outgoing instance even though it is no longer in the payload.
+  for (const [key, prev] of Object.entries(seen)) {
+    const at = prev?.resets_at
+    if (typeof at !== 'number' || !isFinite(at) || at >= now || at < pruneBefore) continue
+    const current = seenNext[key]
+    if (current && current.resets_at === at) continue
+    const rkey = `${key}:${at}:rollover`
+    if (fired[rkey] != null || firedNext[rkey] != null) {
+      remember(rkey, at)
+      continue
+    }
+    if (!settings.enabled || !settings.rollover) continue
+    const providerId = key.slice(0, key.indexOf(':'))
+    if (muted.has(providerId)) continue
+    const option = PROVIDER_OPTIONS.find((o) => o.id === providerId)
+    firedNext[rkey] = at
+    fires.push({
+      key: rkey,
+      kind: 'rollover',
+      message: alertRolloverMessage(option?.name || providerId, prev.label || 'window', prev.used_pct),
+    })
+  }
+
+  // Carry over still-relevant fired entries and drop the rest.
+  for (const [key, at] of Object.entries(fired)) {
+    if (typeof at === 'number' && isFinite(at) && at >= pruneBefore && firedNext[key] == null) {
+      firedNext[key] = at
+    }
+  }
+
+  return { fires, seenNext, firedNext }
 }
 
 function codexResetTooltip(resets) {
@@ -639,8 +863,9 @@ function visibleProviderList(providers) {
   return providers.filter((provider) => visible.has(provider.id))
 }
 
-function SettingsMenu({ storage }) {
+function SettingsMenu({ storage, providers }) {
   const visible = useValue($visibleProviders)
+  const alerts = useValue($alerts)
 
   const toggleProvider = (id, next) => {
     const current = new Set(visible)
@@ -650,6 +875,40 @@ function SettingsMenu({ storage }) {
     $visibleProviders.set(ids)
     storage.set(PROVIDERS_STORAGE_KEY, ids)
   }
+
+  const setAlertField = (patch) => {
+    const next = { ...$alerts.get(), ...patch }
+    $alerts.set(next)
+    storage.set(ALERTS_STORAGE_KEY, next)
+  }
+
+  const commitLeads = (field) => (text) => {
+    // Unitless numbers, stored as typed: evaluateAlerts re-normalizes to
+    // seconds at read time, so storage stays human-readable ("60", "10, 5").
+    const parsed = parseLeadsList(text, 1)
+    if (parsed == null) return // invalid input keeps the previous list
+    setAlertField({ [field]: parsed })
+  }
+
+  const commitCap = (text) => {
+    const n = Number(String(text).trim())
+    if (!Number.isFinite(n)) return
+    setAlertField({ usageCapPct: Math.min(100, Math.max(0, n)) })
+  }
+
+  const toggleMute = (id, unmuted) => {
+    const set = new Set(alerts.mutedProviders)
+    if (unmuted) set.delete(id)
+    else set.add(id)
+    setAlertField({ mutedProviders: [...set] })
+  }
+
+  // Only providers that actually report windows can alert; the list grows as
+  // recovered providers start reporting again.
+  const alertProviders = (providers || []).filter((p) => (p.windows || []).length > 0)
+  const muted = new Set(alerts.mutedProviders)
+
+  const rowClass = 'flex items-center justify-between gap-3'
 
   return jsxs(Popover, {
     children: [
@@ -679,7 +938,7 @@ function SettingsMenu({ storage }) {
             }),
             ...PROVIDER_OPTIONS.map((option) =>
               jsxs('label', {
-                className: 'flex items-center justify-between gap-3',
+                className: rowClass,
                 children: [
                   jsx('span', { children: option.label }),
                   jsx(Switch, {
@@ -691,10 +950,138 @@ function SettingsMenu({ storage }) {
                 ],
               }, option.id)
             ),
+            jsx('div', {
+              className: 'font-medium text-(--ui-text-primary)',
+              children: 'Alerts',
+            }),
+            jsxs('label', {
+              className: rowClass,
+              children: [
+                jsx('span', { children: 'Expiry warnings' }),
+                jsx(Switch, {
+                  id: 'llm-usage-alerts-enabled',
+                  size: 'xs',
+                  checked: alerts.enabled,
+                  onCheckedChange: (next) => setAlertField({ enabled: next }),
+                }),
+              ],
+            }),
+            jsxs('label', {
+              className: rowClass,
+              children: [
+                jsx('span', { children: 'Rollover notices' }),
+                jsx(Switch, {
+                  id: 'llm-usage-alerts-rollover',
+                  size: 'xs',
+                  checked: alerts.rollover,
+                  onCheckedChange: (next) => setAlertField({ rollover: next }),
+                }),
+              ],
+            }),
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2',
+              children: [
+                jsx('span', {
+                  className: 'shrink-0',
+                  children: '5h lead (min)',
+                }),
+                jsx(AlertTextInput, {
+                  display: alerts.leadsFiveHourMin.join(', '),
+                  placeholder: '60',
+                  ariaLabel: 'Minutes before a 5-hour reset to warn, comma-separated',
+                  onCommit: commitLeads('leadsFiveHourMin'),
+                }),
+              ],
+            }),
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2',
+              children: [
+                jsx('span', {
+                  className: 'shrink-0',
+                  children: 'Weekly lead (h)',
+                }),
+                jsx(AlertTextInput, {
+                  display: alerts.leadsWeeklyHours.join(', '),
+                  placeholder: '10, 5',
+                  ariaLabel: 'Hours before a weekly reset to warn, comma-separated',
+                  onCommit: commitLeads('leadsWeeklyHours'),
+                }),
+              ],
+            }),
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2',
+              children: [
+                jsx('span', {
+                  className: 'shrink-0',
+                  children: 'Warn under % used',
+                }),
+                jsx(AlertTextInput, {
+                  display: String(alerts.usageCapPct),
+                  placeholder: '50',
+                  width: '52px',
+                  ariaLabel: 'Only warn when the window is under this percent used',
+                  onCommit: commitCap,
+                }),
+              ],
+            }),
+            alertProviders.length
+              ? [
+                  jsx('div', {
+                    key: 'alert-providers-header',
+                    className: 'font-medium text-(--ui-text-primary)',
+                    children: 'Alert providers',
+                  }),
+                  ...alertProviders.map((p) =>
+                    jsxs('label', {
+                      className: rowClass,
+                      key: `alert-${p.id}`,
+                      children: [
+                        jsx('span', { children: p.name }),
+                        jsx(Switch, {
+                          id: `llm-usage-alert-provider-${p.id}`,
+                          size: 'xs',
+                          checked: !muted.has(p.id),
+                          onCheckedChange: (next) => toggleMute(p.id, next),
+                        }),
+                      ],
+                    })
+                  ),
+                ]
+              : null,
           ],
         }),
       }),
     ],
+  })
+}
+
+/** Small text field that commits its parsed value on blur/Enter; Escape reverts. */
+function AlertTextInput({ display, placeholder, ariaLabel, onCommit, width }) {
+  const [draft, setDraft] = useState(null)
+  const shown = draft ?? display
+  return jsx('input', {
+    type: 'text',
+    inputMode: 'decimal',
+    'aria-label': ariaLabel,
+    placeholder,
+    className:
+      'rounded px-1.5 py-0.5 text-[0.6875rem] tabular-nums text-(--ui-text-primary) outline-none',
+    style: {
+      width: width || '76px',
+      border: '1px solid color-mix(in srgb, var(--ui-text-primary) 18%, transparent)',
+      background: 'color-mix(in srgb, var(--ui-text-primary) 4%, transparent)',
+    },
+    value: shown,
+    'data-floating-no-drag': '',
+    onChange: (e) => setDraft(e.target.value),
+    onBlur: () => {
+      if (draft != null && draft !== display) onCommit(draft)
+      setDraft(null)
+    },
+    onKeyDown: (e) => {
+      if (e.key === 'Enter') e.currentTarget.blur()
+      if (e.key === 'Escape') setDraft(null)
+    },
   })
 }
 
@@ -812,7 +1199,7 @@ function UsageBoard({ rest, mode, onClose, onFloat, onModeChange, storage, onRes
               : 'Plan windows',
           }),
           isFetching ? jsx(GlyphSpinner, { className: 'h-3.5 w-3.5 shrink-0' }) : null,
-          storage ? jsx(SettingsMenu, { storage }) : null,
+          storage ? jsx(SettingsMenu, { storage, providers: providersFromPayload(data) }) : null,
           isFloat && onModeChange
             ? jsx(Tip, {
                 label: 'Dock panel to the right',
@@ -1035,6 +1422,7 @@ export default {
           ? Math.max(SIZE_LIMITS.height[0], Math.min(SIZE_LIMITS.height[1], storedSize.height))
           : DEFAULT_FLOATING_SIZE.height,
     })
+    $alerts.set(normalizeAlerts(ctx.storage.get(ALERTS_STORAGE_KEY, null)))
 
     /** @type {null | (() => void)} */
     let disposePane = null
@@ -1243,5 +1631,79 @@ export default {
         },
       },
     ])
+
+    // ── Expiry / rollover notification ticker ─────────────────────────────────
+    //
+    // Runs every minute for as long as the app runs — including with every
+    // pane closed, since the status chip's query (refetchIntervalInBackground)
+    // keeps the usage cache warm. When nothing is polling (chip/panes hidden),
+    // a direct non-forced fetch covers the gap: it reads the backend's cached
+    // snapshot without kicking a fresh provider sweep.
+    let alertSeen = ctx.storage.get(ALERT_SEEN_STORAGE_KEY, {}) || {}
+    let alertFired = ctx.storage.get(ALERT_FIRED_STORAGE_KEY, {}) || {}
+    let alertBusy = false
+    let alertPersistedAt = 0
+
+    const persistAlertState = (force) => {
+      const nowMs = Date.now()
+      if (!force && nowMs - alertPersistedAt < 300_000) return
+      alertPersistedAt = nowMs
+      try {
+        ctx.storage.set(ALERT_SEEN_STORAGE_KEY, alertSeen)
+        ctx.storage.set(ALERT_FIRED_STORAGE_KEY, alertFired)
+      } catch {
+        // A storage hiccup must never kill the ticker — state stays in memory.
+      }
+    }
+
+    const alertTick = async () => {
+      if (alertBusy) return
+      alertBusy = true
+      try {
+        const settings = $alerts.get()
+        if (!settings.enabled) {
+          // Off means off: drop tracked state so re-enabling starts fresh
+          // instead of replaying everything that happened while disabled.
+          alertSeen = {}
+          alertFired = {}
+          return
+        }
+        let payload = queryClient.getQueryData(QUERY_KEY)
+        const refreshedMs = payload?.refreshed_at ? Date.parse(payload.refreshed_at) : 0
+        if (!payload || !refreshedMs || Date.now() - refreshedMs > 6 * 60_000) {
+          payload = await fetchUsage(ctx.rest, false)
+        }
+        const providers = providersFromPayload(payload)
+        if (!providers.length) return
+        const { fires, seenNext, firedNext } = evaluateAlerts({
+          providers,
+          settings,
+          seen: alertSeen,
+          fired: alertFired,
+          now: Date.now() / 1000,
+        })
+        alertSeen = seenNext
+        alertFired = firedNext
+        for (const fire of fires) {
+          host.notify({
+            kind: fire.kind === 'rollover' ? 'info' : 'warning',
+            message: fire.message,
+          })
+        }
+        persistAlertState(fires.length > 0)
+      } catch {
+        // A failed tick (backend down, network blip) retries next minute.
+      } finally {
+        alertBusy = false
+      }
+    }
+
+    if (typeof setInterval === 'function') {
+      const timer = setInterval(() => {
+        void alertTick()
+      }, 60_000)
+      ctx.onDispose(() => clearInterval(timer))
+    }
+    void alertTick()
   },
 }
