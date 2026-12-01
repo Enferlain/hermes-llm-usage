@@ -1689,6 +1689,22 @@ export default {
             kind: fire.kind === 'rollover' ? 'info' : 'warning',
             message: fire.message,
           })
+          // The in-app toast only reaches a user who is looking at Hermes.
+          // ctx.os.notify is the same Electron pipeline the app's own
+          // approval/turn alerts use, and it self-gates to fire only while
+          // the window is backgrounded/unfocused — so quota alerts land even
+          // when nobody is watching. Silenceable per device under Settings ▸
+          // Notifications ▸ "Plugin notifications".
+          if (typeof ctx.os?.notify === 'function') {
+            try {
+              ctx.os.notify({
+                title: fire.kind === 'rollover' ? 'Quota window reset' : 'Quota expiring',
+                body: fire.message,
+              })
+            } catch {
+              // An OS-notification failure must never affect the in-app toast.
+            }
+          }
         }
         persistAlertState(fires.length > 0)
       } catch {
